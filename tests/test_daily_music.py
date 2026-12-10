@@ -117,5 +117,98 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
                 extras = bot.send_audio.await_args_list[60:]
                 self.assertTrue(all(dm.track_group(c.kwargs["audio"].name) == "melon" for c in extras))
 
+    async def test_upload_timeout_retries_streaming_and_file_id_reuse(self):
+        WriteTimeout = type("WriteTimeout", (Exception,), {})
+        ReadTimeout = type("ReadTimeout", (Exception,), {})
+        TimedOut = type("TimedOut", (Exception,), {})
+        BadRequest = type("BadRequest", (Exception,), {})
+        Forbidden = type("Forbidden", (Exception,), {})
+        RetryAfter = type("RetryAfter", (Exception,), {})
+
+        def make_wrapped(outer_cls, inner_cls):
+            try:
+                try:
+                    raise inner_cls()
+                except inner_cls as inner:
+                    raise outer_cls("Timed out") from inner
+            except outer_cls as outer:
+                return outer
+
+        class FakeInputFile:
+            def __init__(self, obj, read_file_handle=True):
+                self.obj = obj
+                self.read_file_handle = read_file_handle
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p1 = Path(tmp) / "other" / "a.mp3"
+            p2 = Path(tmp) / "other" / "b.mp3"
+            p_empty = Path(tmp) / "other" / "empty.mp3"
+            p1.parent.mkdir(exist_ok=True)
+            p1.write_bytes(b"audio-a")
+            p2.write_bytes(b"audio-b")
+            p_empty.write_bytes(b"")
+            tracks = [(str(p_empty), {"title": "empty"}), (str(p1), {"title": "a"}), (str(p2), {"title": "b"})]
+
+            bot = SimpleNamespace(get_chat=AsyncMock(), send_audio=AsyncMock())
+            context = SimpleNamespace(bot=bot)
+            fake_telegram = SimpleNamespace(InputFile=FakeInputFile)
+            fake_errors = SimpleNamespace(BadRequest=BadRequest, Forbidden=Forbidden, RetryAfter=RetryAfter)
+
+            with patch.dict(os.environ, {"MUSIC_CHANNEL_ID": "100", "MUSIC_PATH": tmp,
+                                         "RECOMMEND_MELON_COUNT": "0", "RECOMMEND_OTHER_COUNT": "2"}), \
+                 patch.dict(sys.modules, {"ollama": SimpleNamespace(Client=Mock()),
+                                          "telegram": fake_telegram, "telegram.error": fake_errors}), \
+                 patch.object(dm.DailyMusic, "recommendation_query", new=AsyncMock(return_value=dm.fallback_intent("겨울", "오전"))), \
+                 patch.object(dm.DailyMusic, "candidates", return_value=tracks), \
+                 patch.object(dm.asyncio, "sleep", new=AsyncMock()), \
+                 patch.object(dm, "datetime") as clock:
+                clock.strptime = datetime.strptime
+                clock.now.return_value = datetime(2026, 12, 10, 5, 0)
+
+                upload_lock = asyncio.Lock()
+                file_id_cache = {}
+                r1 = dm.DailyMusic(None, None, str(Path(tmp) / "state.db"), "embed", "host",
+                                   channel=100, upload_lock=upload_lock, file_id_cache=file_id_cache)
+                r2 = dm.DailyMusic(None, None, str(Path(tmp) / "state.db"), "embed", "host",
+                                   channel=200, upload_lock=upload_lock, file_id_cache=file_id_cache)
+
+                # Track 1 fails once with WriteTimeout (definitely unsent) then succeeds with file_id;
+                # Track 2 fails with ReadTimeout (uncertain) and must NOT be retried.
+                bot.send_audio.side_effect = [
+                    make_wrapped(TimedOut, WriteTimeout),
+                    SimpleNamespace(audio=SimpleNamespace(file_id="fid-a")),
+                    make_wrapped(TimedOut, ReadTimeout),
+                ]
+                await r1.tick(context)
+                self.assertEqual(bot.send_audio.await_count, 3)
+                first_call = bot.send_audio.await_args_list[0].kwargs
+                self.assertIsInstance(first_call["audio"], FakeInputFile)
+                self.assertFalse(first_call["audio"].read_file_handle)
+                self.assertEqual(first_call["pool_timeout"], dm.SEND_POOL_TIMEOUT)
+                self.assertEqual(first_call["write_timeout"], dm.SEND_WRITE_TIMEOUT)
+                self.assertEqual(first_call["read_timeout"], dm.SEND_READ_TIMEOUT)
+
+                with r1.db() as db:
+                    rows = dict(db.execute("SELECT path, state FROM daily_deliveries WHERE channel='100'").fetchall())
+                self.assertEqual(rows, {str(p1.resolve()): "sent", str(p2.resolve()): "pending"})
+
+                # Second recipient reuses cached file_id for p1; if BadRequest happens on cached file_id,
+                # it falls back to uploading the file.
+                bot.send_audio.reset_mock()
+                bot.send_audio.side_effect = [
+                    BadRequest("wrong file identifier"),
+                    SimpleNamespace(audio=SimpleNamespace(file_id="fid-a-new")),
+                    make_wrapped(TimedOut, WriteTimeout),
+                    make_wrapped(TimedOut, WriteTimeout),
+                    make_wrapped(TimedOut, WriteTimeout),
+                ]
+                await r2.tick(context)
+                self.assertEqual(bot.send_audio.await_args_list[0].kwargs["audio"], "fid-a")
+                self.assertIsInstance(bot.send_audio.await_args_list[1].kwargs["audio"], FakeInputFile)
+                # p2 exhausted retries with WriteTimeout -> pending reservation released for catchup.
+                with r2.db() as db:
+                    rows2 = dict(db.execute("SELECT path, state FROM daily_deliveries WHERE channel='200'").fetchall())
+                self.assertEqual(rows2, {str(p1.resolve()): "sent"})
+
 if __name__ == "__main__":
     unittest.main()

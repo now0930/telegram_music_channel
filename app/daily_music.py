@@ -16,6 +16,37 @@ from music_intent import vocabulary, choose_intent, fallback_intent, rank_candid
 
 log = logging.getLogger(__name__)
 MODEL = "hf.co/sky7350/Mica-v0.1-4B:Q5_K_M"
+SEND_CONNECT_TIMEOUT = 60
+SEND_WRITE_TIMEOUT = 180
+SEND_READ_TIMEOUT = 300
+SEND_POOL_TIMEOUT = 60
+SEND_MAX_ATTEMPTS = 3
+SEND_RETRY_DELAY = 5
+MAX_TELEGRAM_AUDIO_BYTES = 50 * 1024 * 1024
+UNSENT_ERROR_NAMES = frozenset({
+    "ConnectTimeout", "WriteTimeout", "PoolTimeout", "ConnectError", "WriteError",
+})
+
+
+def audio_upload_input(audio):
+    """Stream audio from disk in chunks instead of buffering the whole file in memory."""
+    try:
+        from telegram import InputFile
+    except ImportError:
+        return audio
+    return InputFile(audio, read_file_handle=False)
+
+
+def is_definitely_unsent(exc):
+    """Return True only when the failure occurred before Telegram received a full request."""
+    seen = set()
+    current = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if type(current).__name__ in UNSENT_ERROR_NAMES:
+            return True
+        current = current.__cause__ or current.__context__
+    return False
 
 
 def fetch(url):
@@ -111,7 +142,8 @@ def recipients():
 
 
 class DailyMusic:
-    def __init__(self, application, collection, db_path, embed_model, host, channel=None):
+    def __init__(self, application, collection, db_path, embed_model, host, channel=None,
+                 upload_lock=None, file_id_cache=None):
         import ollama
         self.application, self.collection = application, collection
         self.client = ollama.Client(host=host, timeout=120)
@@ -132,6 +164,8 @@ class DailyMusic:
         if self.repeat_days < 0 or self.low_priority_max < 0:
             raise ValueError("Repeat days and low priority maximum must be nonnegative")
         self.lock = asyncio.Lock()
+        self.upload_lock = upload_lock if upload_lock is not None else asyncio.Lock()
+        self.file_id_cache = file_id_cache if file_id_cache is not None else {}
         self.db_path = db_path
         with self.db() as db:
             db.execute("CREATE TABLE IF NOT EXISTS daily_deliveries (channel TEXT, day TEXT, "
@@ -226,6 +260,67 @@ class DailyMusic:
                       zip(result["ids"][0], result["metadatas"][0]) if meta]
         return rank_candidates(candidates, query)
 
+    async def _send_audio_file(self, bot, path, caption):
+        cache_key = None
+        try:
+            stat = Path(path).stat()
+            cache_key = (path, stat.st_size, stat.st_mtime_ns)
+        except OSError:
+            pass
+        use_cache = True
+        attempt = 0
+        while attempt < SEND_MAX_ATTEMPTS:
+            attempt += 1
+            cached_file_id = None
+            try:
+                async with self.upload_lock:
+                    if use_cache and cache_key:
+                        cached_file_id = self.file_id_cache.get(cache_key)
+                    if cached_file_id:
+                        message = await bot.send_audio(
+                            chat_id=self.channel,
+                            audio=cached_file_id,
+                            caption=caption,
+                            write_timeout=SEND_WRITE_TIMEOUT,
+                            read_timeout=SEND_READ_TIMEOUT,
+                            connect_timeout=SEND_CONNECT_TIMEOUT,
+                            pool_timeout=SEND_POOL_TIMEOUT,
+                        )
+                    else:
+                        with open(path, "rb") as audio:
+                            message = await bot.send_audio(
+                                chat_id=self.channel,
+                                audio=audio_upload_input(audio),
+                                caption=caption,
+                                write_timeout=SEND_WRITE_TIMEOUT,
+                                read_timeout=SEND_READ_TIMEOUT,
+                                connect_timeout=SEND_CONNECT_TIMEOUT,
+                                pool_timeout=SEND_POOL_TIMEOUT,
+                            )
+                    audio_obj = getattr(message, "audio", None)
+                    file_id = getattr(audio_obj, "file_id", None)
+                    if cache_key and isinstance(file_id, str) and file_id:
+                        if len(self.file_id_cache) >= 500:
+                            self.file_id_cache.pop(next(iter(self.file_id_cache)))
+                        self.file_id_cache[cache_key] = file_id
+                return
+            except Exception as exc:
+                if cached_file_id and type(exc).__name__ == "BadRequest":
+                    log.warning("Cached file_id rejected for %s; falling back to file upload", path)
+                    self.file_id_cache.pop(cache_key, None)
+                    use_cache = False
+                    attempt -= 1
+                    continue
+                if is_definitely_unsent(exc) and attempt < SEND_MAX_ATTEMPTS:
+                    delay = SEND_RETRY_DELAY * attempt
+                    log.warning(
+                        "Upload did not complete (%s) for %s; retrying (%d/%d) in %ds",
+                        type(exc).__name__, path, attempt, SEND_MAX_ATTEMPTS, delay,
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+                raise
+
     async def tick(self, context):
         from telegram.error import BadRequest, Forbidden, RetryAfter
         if self.lock.locked():
@@ -255,8 +350,16 @@ class DailyMusic:
                 candidates = await asyncio.to_thread(self.candidates, query)
                 music_root = Path(os.getenv("MUSIC_PATH", "/music")).resolve()
                 for path, meta in candidates:
-                    path = str(Path(path).resolve())
-                    if path in used or not Path(path).is_relative_to(music_root) or not Path(path).is_file():
+                    file_path = Path(path).resolve()
+                    path = str(file_path)
+                    if path in used or not file_path.is_relative_to(music_root) or not file_path.is_file():
+                        continue
+                    try:
+                        file_size = file_path.stat().st_size
+                    except OSError:
+                        continue
+                    if file_size == 0 or file_size > MAX_TELEGRAM_AUDIO_BYTES:
+                        log.warning("Skipping track outside Telegram size limits (%d bytes): %s", file_size, path)
                         continue
                     if self.quota_reached(counts):
                         break
@@ -274,18 +377,25 @@ class DailyMusic:
                     counts[group] += 1
                     low_priority_count += int(low_priority)
                     try:
-                        with open(path, "rb") as audio:
-                            await context.bot.send_audio(chat_id=self.channel, audio=audio,
-                                caption=(f"🎵 {day} {slot} 추천 {completed}/{self.total}\n"
-                                    f"{meta.get('artist', '')} - {meta.get('title', '')}\n{describe_intent(query)}")[:1024],
-                                write_timeout=120, read_timeout=120, connect_timeout=30)
+                        caption = (
+                            f"🎵 {day} {slot} 추천 {completed}/{self.total}\n"
+                            f"{meta.get('artist', '')} - {meta.get('title', '')}\n{describe_intent(query)}"
+                        )[:1024]
+                        await self._send_audio_file(context.bot, path, caption)
                         self.finish_delivery(day, path)
                     except (BadRequest, Forbidden, RetryAfter) as exc:
                         # Telegram explicitly rejected this request: nothing was delivered.
                         self.finish_delivery(day, path, rejected=True)
                         log.error("Telegram rejected delivery (%s): %s; stopping this batch", type(exc).__name__, exc)
                         return
-                    except Exception:
+                    except Exception as exc:
+                        if is_definitely_unsent(exc):
+                            self.finish_delivery(day, path, rejected=True)
+                            log.error(
+                                "Upload failed before delivery after %d attempts (%s): %s; stopping this batch for catchup",
+                                SEND_MAX_ATTEMPTS, type(exc).__name__, path,
+                            )
+                            return
                         log.exception("Delivery outcome uncertain; reserved track will not be retried: %s", path)
                     await asyncio.sleep(2)
                 for group, quota in self.quotas.items():
@@ -304,8 +414,11 @@ def install(application, collection, db_path, embed_model, host):
     if not targets:
         log.info("Daily recommendations disabled (set MUSIC_CHANNEL_ID to enable)")
         return
+    upload_lock = asyncio.Lock()
+    file_id_cache = {}
     for index, target in enumerate(targets):
-        runner = DailyMusic(application, collection, db_path, embed_model, host, channel=target)
+        runner = DailyMusic(application, collection, db_path, embed_model, host, channel=target,
+                            upload_lock=upload_lock, file_id_cache=file_id_cache)
         for slot, at in runner.schedule:
             application.job_queue.run_daily(runner.tick, time=at.replace(tzinfo=runner.timezone),
                                             name=f"music-{index}-{slot}")
