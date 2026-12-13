@@ -19,6 +19,7 @@ import sys
 import random
 import time
 import logging
+import uuid
 import aiosqlite
 from difflib import SequenceMatcher
 
@@ -62,6 +63,9 @@ MAX_RESULTS = 10
 CAPTION_LIMIT = 1024
 
 BOT_DB_PATH = "./bot_data.db"
+QUEUE_DIR = os.getenv("MUSIC_QUEUE_DIR", "./music_queue")
+QUEUE_TIMEOUT_SECONDS = int(os.getenv("MUSIC_QUEUE_TIMEOUT", "900"))
+OWNER_CHAT_IDS = {x.strip() for x in os.getenv("OWNER_CHAT_IDS", "").split(",") if x.strip()}
 MAX_USERS = 10
 TTL_SECONDS = 7 * 24 * 60 * 60
 
@@ -288,9 +292,22 @@ def normalize_intent(intent: dict, user_query: str) -> dict:
                 break
 
     # 💡 [수정 포인트 2] 폴더나 가수가 명확히 지정되었으면 '멜롬 5' 같은 오타성 키워드는 제거
+    has_structured_filter = any(
+        fixed.get(field)
+        for field in (
+            "directory",
+            "artist",
+            "title",
+            "mood",
+            "genre_fixed",
+            "era",
+            "year",
+            "is_instrumental",
+        )
+    )
     if not fixed.get("keyword"):
         # 다른 조건이 아예 없을 때만 원문을 키워드로 사용
-        if not fixed.get("directory") and not fixed.get("artist") and not fixed.get("title"):
+        if not has_structured_filter:
             fixed["keyword"] = cleaned_keyword or user_query
     else:
         # 만약 디렉토리가 확실한데 keyword에 쓸데없는 오타가 들어있다면 제거
@@ -466,7 +483,11 @@ def _search_music_sync(intent: dict) -> tuple[list[str], list[dict]]:
             if not candidate:
                 continue
 
-            if keyword in candidate or candidate in keyword:
+            if keyword == candidate:
+                return True
+            if len(keyword) >= 2 and keyword in candidate:
+                return True
+            if len(candidate) >= 2 and candidate in keyword:
                 return True
 
             if len(keyword) < 4 or len(candidate) < 4:
@@ -486,11 +507,16 @@ def _search_music_sync(intent: dict) -> tuple[list[str], list[dict]]:
     search_dir_clean = raw_dir.replace(" ", "").lower() if raw_dir else ""
     target_dirs = ARTIST_ALIASES.get(search_dir_clean, [search_dir_clean]) if search_dir_clean else []
 
+    has_metadata_filter = any(
+        intent.get(field)
+        for field in ("year", "era", "mood", "genre_fixed", "is_instrumental")
+    )
     raw_keywords = [
         _to_text(intent.get("title")),
         _to_text(intent.get("artist")),
-        _to_text(intent.get("keyword")),
     ]
+    if not has_metadata_filter:
+        raw_keywords.append(_to_text(intent.get("keyword")))
 
     search_keywords = []
 
@@ -602,7 +628,9 @@ def _search_music_sync(intent: dict) -> tuple[list[str], list[dict]]:
         query_text = intent.get("keyword") or "음악"
 
     logger.info(f"🧠 벡터 임베딩 텍스트: {query_text}")
-    embed_resp = ollama.embeddings(model=EMBED_MODEL, prompt=query_text)
+    embed_resp = ollama.Client(host=OLLAMA_HOST).embeddings(
+        model=EMBED_MODEL, prompt=query_text
+    )
 
     query_embed = (
         embed_resp.get("embedding")
@@ -713,8 +741,191 @@ async def send_music_files(context, chat_id, update, file_paths, metadatas, user
 
     return success
 
+
+# ═════════════════════════════════════════════════════════════════════════════════════
+#  🔁 Muse intent-conversion queue
+# ═════════════════════════════════════════════════════════════════════════════════════
+class _StatusShim:
+    """safe_edit() 호환용: chat_id/message_id로 상태 메시지를 수정한다."""
+    def __init__(self, bot, chat_id, message_id):
+        self._bot, self._chat_id, self._message_id = bot, chat_id, message_id
+    async def edit_text(self, text):
+        await self._bot.edit_message_text(chat_id=self._chat_id,
+                                          message_id=self._message_id, text=text)
+
+class _CtxShim:
+    def __init__(self, bot):
+        self.bot = bot
+
+def _queue_path(*parts):
+    return os.path.join(QUEUE_DIR, *parts)
+
+def _extract_directory_from_path(path: str, music_root: str = MUSIC_PATH) -> str:
+    path_text = _to_text(path)
+    if not path_text:
+        return ""
+    normalized = path_text.replace("\\", "/")
+    root = music_root.replace("\\", "/").rstrip("/")
+    if root and normalized.startswith(root + "/"):
+        rel = normalized[len(root) + 1 :]
+        parts = [p for p in rel.split("/") if p]
+        return parts[0] if len(parts) > 1 else ""
+    return os.path.basename(os.path.dirname(normalized))
+
+def export_vocabulary():
+    """DB 메타데이터 실제 값 목록을 큐 폴더에 내보내 Muse 변환에 쓰게 한다."""
+    try:
+        from collections import Counter
+        data = collection.get(include=["metadatas"])
+        vocab = {}
+        for field in ["mood", "genre_fixed", "era", "directory", "is_instrumental"]:
+            counter = Counter()
+            for meta in data.get("metadatas") or []:
+                if not isinstance(meta, dict):
+                    continue
+                if field == "directory":
+                    value = _to_text(meta.get("directory")) or _extract_directory_from_path(
+                        meta.get("path")
+                    )
+                else:
+                    value = _to_text(meta.get(field))
+                if value and value != "미상":
+                    counter[value] += 1
+            vocab[field] = [v for v, _ in counter.most_common(40)]
+        os.makedirs(QUEUE_DIR, exist_ok=True)
+        vocab_tmp = _queue_path("vocabulary.json.tmp")
+        with open(vocab_tmp, "w", encoding="utf-8") as f:
+            json.dump(vocab, f, ensure_ascii=False, indent=2)
+        os.replace(vocab_tmp, _queue_path("vocabulary.json"))
+        logger.info("📚 vocabulary.json 내보내기 완료")
+    except Exception as e:
+        logger.warning("vocabulary 내보내기 실패: %s", e)
+
+async def _process_queued(application, req, intent):
+    chat_id = req["chat_id"]
+    user_query = req["query"]
+    status_msg = _StatusShim(application.bot, chat_id, req.get("status_message_id"))
+    try:
+        intent = normalize_intent(intent, user_query)
+        file_paths, metadatas = await search_music(intent)
+        if not file_paths:
+            await safe_edit(status_msg, "😢 결과가 없습니다.")
+            return
+        await safe_edit(status_msg, f"🎧 {len(file_paths)}곡을 찾았습니다. 전송 시작!")
+        success = await send_music_files(
+            context=_CtxShim(application.bot), chat_id=chat_id, update=None,
+            file_paths=file_paths, metadatas=metadatas,
+            user_query=user_query, status_msg=status_msg)
+        await application.bot.send_message(chat_id=chat_id,
+                                           text=f"✅ 완료: {success}/{len(file_paths)}곡")
+    except Exception as e:
+        logger.exception("큐 처리 에러: %s", e)
+        await safe_edit(status_msg, "❌ 처리 중 오류가 발생했습니다.")
+
+async def process_queue_once(application, now: float | None = None):
+    current_time = time.time() if now is None else now
+    inbox = _queue_path("inbox")
+    if not os.path.isdir(inbox):
+        return
+    for name in sorted(os.listdir(inbox)):
+        if not name.endswith(".json"):
+            continue
+        req_id = name[:-5]
+        inbox_file = os.path.join(inbox, name)
+        outbox_file = _queue_path("outbox", name)
+        try:
+            with open(inbox_file, encoding="utf-8") as f:
+                req = json.load(f)
+        except Exception:
+            continue
+
+        elapsed = current_time - float(req.get("created_at", 0))
+        if os.path.exists(outbox_file):
+            try:
+                with open(outbox_file, encoding="utf-8") as f:
+                    result = json.load(f)
+            except json.JSONDecodeError:
+                if elapsed <= QUEUE_TIMEOUT_SECONDS:
+                    logger.debug("⏳ outbox JSON 쓰기 완료 대기: %s", req_id)
+                    continue
+                logger.warning("⚠️ outbox JSON 파싱 실패 후 timeout: %s", req_id)
+                status_msg = _StatusShim(
+                    application.bot, req["chat_id"], req.get("status_message_id")
+                )
+                await safe_edit(
+                    status_msg,
+                    "⏰ Muse 변환 결과를 읽지 못해 요청을 종료했어요. 잠시 후 다시 시도해 주세요.",
+                )
+                for src, dst_name in [
+                    (inbox_file, f"{req_id}.inbox.timeout.json"),
+                    (outbox_file, f"{req_id}.outbox.invalid.json"),
+                ]:
+                    try:
+                        os.replace(src, _queue_path("done", dst_name))
+                    except OSError:
+                        pass
+                continue
+            except Exception as e:
+                logger.warning("outbox 읽기 실패 (%s): %s", req_id, e)
+                continue
+
+            if isinstance(result, dict):
+                if isinstance(result.get("intent"), dict):
+                    intent = result["intent"]
+                elif "intent" not in result:
+                    intent = result
+                else:
+                    intent = {}
+            else:
+                intent = {}
+
+            await _process_queued(application, req, intent)
+            for src, dst_name in [
+                (inbox_file, f"{req_id}.inbox.json"),
+                (outbox_file, f"{req_id}.outbox.json"),
+            ]:
+                try:
+                    os.replace(src, _queue_path("done", dst_name))
+                except OSError:
+                    pass
+        elif elapsed > QUEUE_TIMEOUT_SECONDS:
+            logger.warning("⏰ 큐 timeout (로컬 LLM fallback 비활성화): %s", req_id)
+            status_msg = _StatusShim(
+                application.bot, req["chat_id"], req.get("status_message_id")
+            )
+            await safe_edit(
+                status_msg,
+                "⏰ Muse 변환 대기 시간이 초과되어 요청을 종료했어요. 잠시 후 다시 시도해 주세요.",
+            )
+            try:
+                os.replace(inbox_file, _queue_path("done", f"{req_id}.timeout.json"))
+            except OSError:
+                pass
+
+async def queue_watcher_task(application):
+    for sub in ["inbox", "outbox", "done"]:
+        os.makedirs(_queue_path(sub), exist_ok=True)
+    await asyncio.to_thread(export_vocabulary)
+    if OWNER_CHAT_IDS:
+        logger.info("🔒 소유자 제한 활성화 (허용 chat 수=%d)", len(OWNER_CHAT_IDS))
+    else:
+        logger.warning("⚠️ OWNER_CHAT_IDS 미설정: 개인 DM 요청이 모두 접수됩니다.")
+    logger.info("🔁 Muse 큐 감시 시작 (timeout=%ss, 로컬 LLM fallback 비활성화)", QUEUE_TIMEOUT_SECONDS)
+    while True:
+        try:
+            await process_queue_once(application)
+        except Exception as e:
+            logger.error("큐 감시 루프 에러: %s", e)
+        await asyncio.sleep(10)
+
 async def handle_query(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message or not update.message.text:
+        return
+
+    chat = update.effective_chat or update.message.chat
+    chat_type = getattr(chat, "type", None)
+    if chat_type != "private":
+        logger.info("🚫 개인 DM 외 채팅 무시: type=%s chat_id=%s", chat_type, getattr(chat, "id", None))
         return
 
     user_query = update.message.text.strip()
@@ -729,34 +940,23 @@ async def handle_query(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if user_query == "DB":
         return await update.message.reply_text(f"DB: {collection.count()}곡")
 
+    if OWNER_CHAT_IDS and str(chat_id) not in OWNER_CHAT_IDS:
+        logger.info("🚫 소유자 아닌 chat 무시: %s", chat_id)
+        return
+
     await update_user_access(chat_id)
 
-    status_msg = await update.message.reply_text("🤔 요청 분석 및 검색 중...")
-
-    try:
-        intent = await extract_intent(user_query)
-        file_paths, metadatas = await search_music(intent)
-
-        if not file_paths:
-            return await safe_edit(status_msg, "😢 결과가 없습니다.")
-
-        await safe_edit(status_msg, f"🎧 {len(file_paths)}곡을 찾았습니다. 전송 시작!")
-
-        success = await send_music_files(
-            context=context,
-            chat_id=chat_id,
-            update=update,
-            file_paths=file_paths,
-            metadatas=metadatas,
-            user_query=user_query,
-            status_msg=status_msg,
-        )
-
-        await update.message.reply_text(f"✅ 완료: {success}/{len(file_paths)}곡")
-
-    except Exception as e:
-        logger.exception("에러: %s", e)
-        await safe_edit(status_msg, "❌ 처리 중 오류가 발생했습니다.")
+    status_msg = await update.message.reply_text(
+        "🤔 Muse 변환 큐에 접수했어요. 변환 후 검색해 보낼게요.")
+    req_id = f"{int(time.time())}-{uuid.uuid4().hex[:8]}"
+    os.makedirs(_queue_path("inbox"), exist_ok=True)
+    req = {"id": req_id, "chat_id": chat_id, "query": user_query,
+           "created_at": time.time(), "status_message_id": status_msg.message_id}
+    tmp = _queue_path("inbox", req_id + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(req, f, ensure_ascii=False)
+    os.replace(tmp, _queue_path("inbox", req_id + ".json"))
+    logger.info("📥 큐 접수: %s %r", req_id, user_query)
 
 # ═════════════════════════════════════════════════════════════════════════════════════
 #  🚀 진입점
@@ -776,6 +976,7 @@ async def handle_application_error(update, context):
 async def post_init(application):
     await init_db()
     asyncio.create_task(ttl_cleanup_task(application))
+    asyncio.create_task(queue_watcher_task(application))
     from daily_music import install
     install(application, collection, BOT_DB_PATH, EMBED_MODEL, OLLAMA_HOST)
 
@@ -786,7 +987,7 @@ if __name__ == "__main__":
 
     app.add_handler(
         MessageHandler(
-            filters.TEXT & (~filters.COMMAND),
+            filters.ChatType.PRIVATE & filters.TEXT & (~filters.COMMAND),
             handle_query,
         )
     )

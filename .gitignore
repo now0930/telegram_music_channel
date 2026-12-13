@@ -39,3 +39,6 @@ Thumbs.db
 *.db
 bot_data.db
 backups/
+
+# Muse 큐 런타임 데이터
+app/music_queue/
